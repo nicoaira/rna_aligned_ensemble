@@ -1,63 +1,120 @@
 #!/usr/bin/env python3
-"""
-RNA Secondary Structure Alignment Generator - Python Version
+from __future__ import annotations
 
-Simulates evolution from ancestral sequences across a binary tree with
-structure-aware mutations and outputs alignments of the leaf sequences.
-"""
-
+import json
 import logging
-import sys
 from pathlib import Path
-from typing import Optional
+import sys
 
 from config.cli_parser import parse_arguments
-from core.alignment_generator import AlignmentDatasetGenerator
-from utils.logger import setup_logging
-from utils.output_handler import OutputHandler
-# Plotting utilities not used in alignment mode
+from core.alignment import write_mapping_json, write_stockholm
+from core.html_panel import build_panel_data_from_files, write_html_panel, write_output_index
+from core.io import ensure_records
+from core.pipeline import generate_ensemble_for_sequence
+
+
+def _setup_logging(debug: bool) -> None:
+    level = logging.DEBUG if debug else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
 
 
 def main() -> int:
-    """Main entry point for the RNA alignment generator."""
-    try:
-        # Parse command line arguments
-        args = parse_arguments()
-        
-        # Setup logging
-        setup_logging(debug=args.debug)
-        logger = logging.getLogger(__name__)
-        
-        logger.info("Starting RNA Alignment Generator (Python version)")
-        logger.info(f"Generating {args.num_alignments} alignments with {args.num_cycles} cycles")
-        logger.info(f"Output directory: {args.output_dir}")
-        
-        # Create output directory
-        output_dir = Path(args.output_dir)
-        output_dir.mkdir(exist_ok=True)
-        
-        # Plotting disabled in alignment mode
-        
-        # Initialize alignment generator
-        generator = AlignmentDatasetGenerator(args)
+    args = parse_arguments()
+    _setup_logging(args.debug)
+    logger = logging.getLogger(__name__)
 
-        # Generate alignments
-        logger.info("Generating alignments...")
-        alignments = generator.generate_alignments()
+    records = ensure_records(args.input, args.sequence)
+    if not records:
+        logger.error("No sequences found.")
+        return 1
 
-        # Handle output
-        output_handler = OutputHandler(args)
-        output_handler.save_alignments(alignments, output_dir)
-        
-        logger.info("Alignment generation completed successfully!")
-        return 0
-        
-    except KeyboardInterrupt:
-        print("\nOperation cancelled by user")
-        return 1
-    except Exception as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return 1
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    panels = []
+    for record in records:
+        logger.info("Processing %s", record.name)
+        result = generate_ensemble_for_sequence(record, args)
+
+        sto_path = output_dir / f"{record.name}.sto"
+        mapping_path = output_dir / f"{record.name}.mapping.json"
+        reps_path = output_dir / f"{record.name}.representatives.json"
+        debug_path = output_dir / f"{record.name}.debug.json"
+
+        anchor_n = len(result.anchor_structures_aligned)
+        pos_n = len(result.positive_structures_aligned)
+        if len(result.anchor_group_ids) != anchor_n:
+            raise RuntimeError("anchor_group_ids length mismatch")
+        if len(result.positive_group_ids) != pos_n:
+            raise RuntimeError("positive_group_ids length mismatch")
+        ids = (
+            [
+                f"{record.name}_A_{i+1:04d}_L5A_{result.anchor_group_ids[i]}"
+                for i in range(anchor_n)
+            ]
+            + [
+                f"{record.name}_P_{i+1:04d}_L5A_{result.positive_group_ids[i]}"
+                for i in range(pos_n)
+            ]
+        )
+        sequences = (
+            [result.anchor_sequence_aligned] * anchor_n
+            + [result.positive_sequence_aligned] * pos_n
+        )
+        structures = result.anchor_structures_aligned + result.positive_structures_aligned
+
+        write_stockholm(
+            sto_path,
+            sequences=sequences,
+            structures=structures,
+            ids=ids,
+            cons_mask=result.cons_mask,
+        )
+        write_mapping_json(
+            mapping_path,
+            sequences=sequences,
+            structures=structures,
+            ids=ids,
+            cons_mask=result.cons_mask,
+            column_to_original=result.column_to_original,
+        )
+
+        if result.representatives:
+            reps_data = [
+                {
+                    "shape": rep.shape,
+                    "structure": rep.structure,
+                    "energy": rep.energy,
+                    "weight": rep.weight,
+                }
+                for rep in result.representatives
+            ]
+            with reps_path.open("w", encoding="utf-8") as handle:
+                json.dump(reps_data, handle, indent=2)
+
+        if result.debug_info:
+            with debug_path.open("w", encoding="utf-8") as handle:
+                json.dump(result.debug_info, handle, indent=2)
+
+        if args.html_panel:
+            panel_data = build_panel_data_from_files(
+                sto_path=sto_path,
+                mapping_path=mapping_path if mapping_path.exists() else None,
+                debug_path=debug_path if debug_path.exists() else None,
+                representatives_path=reps_path if reps_path.exists() else None,
+            )
+            panel_path = output_dir / f"{record.name}.panel.html"
+            write_html_panel(panel_path, panel_data)
+            panels.append(panel_path)
+
+    if args.html_panel and panels:
+        write_output_index(output_dir, panels)
+
+    logger.info("Done.")
+    return 0
 
 
 if __name__ == "__main__":

@@ -1,23 +1,17 @@
-"""
-Core package for the RNA alignment generator.
-"""
+"""Core utilities for the RNA ensemble generator."""
 
-from .models import (
-    RnaTriplet, DatasetMetadata, BulgeGraph, GraphNode,
-    ModificationCounts, SampledModifications, ActionCounts, NodeType,
-    ModificationType, classify_node,
-    AlignmentLeaf, AlignmentResult, AlignmentMetadata,
+from .types import (
+    EditOp,
+    EnsembleEntry,
+    EnsembleGroup,
+    SequenceRecord,
 )
-from .rna_generator import RnaGenerator, BulgeGraphParser
-from .modification_engine import ModificationEngine
-from .bulge_graph_updater import BulgeGraphUpdater
-from .alignment_generator import AlignmentDatasetGenerator
+from .pipeline import generate_ensemble_for_sequence
 
 __all__ = [
-    'RnaTriplet', 'DatasetMetadata', 'BulgeGraph', 'GraphNode',
-    'ModificationCounts', 'SampledModifications', 'ActionCounts', 'NodeType',
-    'ModificationType', 'classify_node', 'RnaGenerator', 
-    'BulgeGraphParser', 'ModificationEngine', 'BulgeGraphUpdater',
-    'AlignmentLeaf', 'AlignmentResult', 'AlignmentMetadata',
-    'AlignmentDatasetGenerator'
+    "EditOp",
+    "EnsembleEntry",
+    "EnsembleGroup",
+    "SequenceRecord",
+    "generate_ensemble_for_sequence",
 ]
