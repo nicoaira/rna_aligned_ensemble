@@ -50,13 +50,15 @@ def main() -> int:
             raise RuntimeError("anchor_group_ids length mismatch")
         if len(result.positive_group_ids) != pos_n:
             raise RuntimeError("positive_group_ids length mismatch")
+        if len(result.positive_source_anchor_ids) != pos_n:
+            raise RuntimeError("positive_source_anchor_ids length mismatch")
         ids = (
             [
                 f"{record.name}_A_{i+1:04d}_L5A_{result.anchor_group_ids[i]}"
                 for i in range(anchor_n)
             ]
             + [
-                f"{record.name}_P_{i+1:04d}_L5A_{result.positive_group_ids[i]}"
+                f"{record.name}_P_{i+1:04d}_L5A_{result.positive_group_ids[i]}_A_{result.positive_source_anchor_ids[i]:04d}"
                 for i in range(pos_n)
             ]
         )

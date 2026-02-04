@@ -82,6 +82,15 @@ def parse_arguments() -> argparse.Namespace:
         ),
     )
     consensus_group.add_argument(
+        "--l5a-keep-fraction",
+        type=float,
+        default=0.90,
+        help=(
+            "Keep only the most abundant L5A groups until their cumulative abundance reaches this "
+            "fraction of the sampled ensemble (default: 0.90). Set to 1.0 to keep all groups."
+        ),
+    )
+    consensus_group.add_argument(
         "--cluster-threshold",
         type=float,
         default=None,
@@ -192,4 +201,6 @@ def parse_arguments() -> argparse.Namespace:
         parser.error("--max-conserved-fraction must be within [0, 1].")
     if args.l5a_fuzzy_clusters is not None and args.l5a_fuzzy_clusters < 0:
         parser.error("--l5a-fuzzy-clusters must be >= 0.")
+    if args.l5a_keep_fraction <= 0 or args.l5a_keep_fraction > 1:
+        parser.error("--l5a-keep-fraction must be within (0, 1].")
     return args

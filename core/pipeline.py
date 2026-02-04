@@ -299,13 +299,56 @@ def generate_ensemble_for_sequence(
     if not groups:
         raise RuntimeError("No L5A groups remained after filtering.")
 
+    groups_all = list(groups)
+    grouping_mode = "exact"
+    if args.l5a_fuzzy_threshold is not None:
+        grouping_mode = "fuzzy-distance"
+    elif any(g.n_unique_shapes > 1 for g in groups_all):
+        grouping_mode = "fuzzy-k"
+
+    # Optionally drop rare groups by cumulative abundance coverage.
+    total_sampled = sum(g.total_count for g in groups_all)
+    keep_fraction = float(getattr(args, "l5a_keep_fraction", 1.0))
+    kept_groups = groups
+    dropped_groups: List[EnsembleGroup] = []
+    if keep_fraction < 1.0:
+        cum = 0
+        kept_groups = []
+        for g in sorted(groups_all, key=lambda gg: gg.group_id):
+            kept_groups.append(g)
+            cum += g.total_count
+            if total_sampled > 0 and (cum / total_sampled) >= keep_fraction:
+                break
+        kept_ids = {g.group_id for g in kept_groups}
+        dropped_groups = [g for g in groups_all if g.group_id not in kept_ids]
+        groups = kept_groups
+
     if args.debug:
         unique_shapes = len(shape_to_group_id)
-        grouping_mode = "exact"
-        if args.l5a_fuzzy_threshold is not None:
-            grouping_mode = "fuzzy-distance"
-        elif args.l5a_fuzzy_clusters > 0 and len(groups) < unique_shapes:
-            grouping_mode = "fuzzy-k"
+        if keep_fraction < 1.0:
+            kept_total = sum(g.total_count for g in groups)
+            logger.debug(
+                "Dropping rare groups: keep_fraction=%.3f kept_groups=%d/%d kept_total=%d/%d (%.2f%%)",
+                keep_fraction,
+                len(groups),
+                len(groups) + len(dropped_groups),
+                kept_total,
+                total_sampled,
+                100.0 * kept_total / max(1, total_sampled),
+            )
+            for g in dropped_groups[:10]:
+                shape_preview = (
+                    g.representative_shape
+                    if len(g.representative_shape) <= 120
+                    else (g.representative_shape[:117] + "...")
+                )
+                logger.debug(
+                    "  DROPPED L5A_%d total=%d n_unique_shapes=%d rep_shape=%s",
+                    g.group_id,
+                    g.total_count,
+                    g.n_unique_shapes,
+                    shape_preview,
+                )
         logger.debug(
             "L5A grouping: mode=%s unique_shapes=%d groups=%d",
             grouping_mode,
@@ -334,11 +377,13 @@ def generate_ensemble_for_sequence(
     protected_pairs = {pair for group in groups for pair in group.conserved_pairs}
     protected_positions = {i for pair in protected_pairs for i in pair}
 
-    eligible_pairs = set(p for p in global_pairs if p not in protected_pairs)
+    eligible_pairs_delete = set(p for p in global_pairs if p not in protected_pairs)
+    eligible_pairs_insert = set(global_pairs)
     eligible_unpaired = set(pos for pos in global_unpaired if pos not in protected_positions)
 
     script = build_global_edit_script(
-        eligible_pairs=eligible_pairs,
+        eligible_pairs_delete=eligible_pairs_delete,
+        eligible_pairs_insert=eligible_pairs_insert,
         eligible_unpaired=eligible_unpaired,
         n_pair_delete=args.pair_delete,
         n_pair_insert=args.pair_insert,
@@ -383,8 +428,9 @@ def generate_ensemble_for_sequence(
             100.0 * edited_cols / max(1, len(plan.columns)),
         )
         logger.debug(
-            "Eligible sites: pairs=%d unpaired=%d | protected_pairs=%d",
-            len(eligible_pairs),
+            "Eligible sites: pairs_del=%d pairs_ins=%d unpaired=%d | protected_pairs=%d",
+            len(eligible_pairs_delete),
+            len(eligible_pairs_insert),
             len(eligible_unpaired),
             len(protected_pairs),
         )
@@ -445,20 +491,36 @@ def generate_ensemble_for_sequence(
     pos_seq_aligned = "".join(pos_seq_aligned_chars)
 
     # Anchor ensemble: the raw RNAsubopt sample (with multiplicity).
+    kept_group_ids_set = {g.group_id for g in groups}
     anchor_sample_structs = [s for s, _e in sampled]
-    anchor_structures_aligned = [align_structure_anchor(s, plan) for s in anchor_sample_structs]
     shape_by_struct: Dict[str, str] = {}
-    anchor_group_ids: List[int] = []
+    anchor_group_ids_all: List[int] = []
     for struct in anchor_sample_structs:
         shape = shape_by_struct.get(struct)
         if shape is None:
             shape = abstract_shape(struct, level=args.shape_level, method=args.shape_method)
             shape_by_struct[struct] = shape
-        anchor_group_ids.append(shape_to_group_id.get(shape, 0))
+        anchor_group_ids_all.append(shape_to_group_id.get(shape, 0))
+
+    # Drop anchor structures that belong to dropped groups, to match the kept ensemble support.
+    anchor_structures_aligned: List[str] = []
+    anchor_group_ids: List[int] = []
+    kept_anchor_structs: List[str] = []
+    for struct, gid in zip(anchor_sample_structs, anchor_group_ids_all):
+        if gid not in kept_group_ids_set:
+            continue
+        anchor_structures_aligned.append(align_structure_anchor(struct, plan))
+        anchor_group_ids.append(gid)
+        kept_anchor_structs.append(struct)
+
+    anchor_indices_by_structure: Dict[str, List[int]] = {}
+    for idx, struct in enumerate(kept_anchor_structs, start=1):
+        anchor_indices_by_structure.setdefault(struct, []).append(idx)
 
     # Positive ensemble: resample within each L5A group to preserve per-shape totals.
     positive_structures_aligned: List[str] = []
     positive_group_ids: List[int] = []
+    positive_source_anchor_ids: List[int] = []
     for group in groups:
         gid = group.group_id
         choices = [e.structure for e in group.entries]
@@ -469,6 +531,11 @@ def generate_ensemble_for_sequence(
         for s in drawn:
             positive_structures_aligned.append(align_structure_positive(s, plan, ins_struct))
             positive_group_ids.append(gid)
+            source_candidates = anchor_indices_by_structure.get(s)
+            if not source_candidates:
+                positive_source_anchor_ids.append(0)
+            else:
+                positive_source_anchor_ids.append(rng.choice(source_candidates))
     if args.debug:
         logger.debug(
             "Ensembles: anchor_n=%d positive_n=%d",
@@ -502,22 +569,25 @@ def generate_ensemble_for_sequence(
         op_counts: Dict[str, int] = {}
         for op in script:
             op_counts[op.op] = op_counts.get(op.op, 0) + 1
-        grouping_mode = "exact"
-        if args.l5a_fuzzy_threshold is not None:
-            grouping_mode = "fuzzy-distance"
-        elif args.l5a_fuzzy_clusters > 0 and len(groups) < len(shape_to_group_id):
-            grouping_mode = "fuzzy-k"
+        kept_total = sum(g.total_count for g in groups)
         debug_info = {
             "sequence_name": record.name,
             "original_length": len(sequence),
             "num_samples": args.num_samples,
             "alignment_length": len(plan.columns),
+            "shape_level": args.shape_level,
+            "shape_method": args.shape_method,
             "l5a_grouping": {
                 "mode": grouping_mode,
                 "unique_shapes": len(shape_to_group_id),
-                "groups": len(groups),
+                "groups_before_drop": len(groups_all),
+                "groups_kept": len(groups),
                 "l5a_fuzzy_clusters": args.l5a_fuzzy_clusters,
                 "l5a_fuzzy_threshold": args.l5a_fuzzy_threshold,
+                "keep_fraction": keep_fraction,
+                "sampled_total": total_sampled,
+                "kept_total": kept_total,
+                "dropped_groups": [g.group_id for g in dropped_groups],
             },
             "cons_mask_ones": cons_mask.count("1"),
             "cons_mask_zeros": cons_mask.count("0"),
@@ -526,7 +596,8 @@ def generate_ensemble_for_sequence(
                 "deleted_columns": deleted_columns,
                 "expected_zeros": inserted_columns + deleted_columns,
             },
-            "eligible_pairs": len(eligible_pairs),
+            "eligible_pairs_delete": len(eligible_pairs_delete),
+            "eligible_pairs_insert": len(eligible_pairs_insert),
             "eligible_unpaired": len(eligible_unpaired),
             "protected_pairs": len(protected_pairs),
             "edit_script_op_counts": op_counts,
@@ -591,6 +662,7 @@ def generate_ensemble_for_sequence(
         positive_structures_aligned=positive_structures_aligned,
         anchor_group_ids=anchor_group_ids,
         positive_group_ids=positive_group_ids,
+        positive_source_anchor_ids=positive_source_anchor_ids,
         cons_mask=cons_mask,
         column_to_original=plan.columns,
         representatives=representatives,

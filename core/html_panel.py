@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from core.cluster import levenshtein
+from core.shapes import abstract_shape
 
 
 @dataclass(frozen=True)
@@ -14,20 +19,26 @@ class PanelEntry:
     kind: str  # "A" (anchor) or "P" (positive) or "U"
     sample_index: int
     l5a_group_id: int
+    source_anchor_id: int
     structure: str
 
 
-_ID_RE = re.compile(r"^(?P<name>.+)_(?P<kind>A|P)_(?P<idx>\\d+)_L5A_(?P<gid>\\d+)$")
+# NOTE: Use single backslashes in raw strings for regex escapes (e.g. r"\d+" not r"\\d+").
+_ID_RE = re.compile(
+    r"^(?P<name>.+)_(?P<kind>A|P)_(?P<idx>\d+)_L5A_(?P<gid>\d+)(?:_A_(?P<src>\d+))?$"
+)
 
 
-def _parse_panel_id(seq_id: str) -> Tuple[str, int, int]:
+def _parse_panel_id(seq_id: str) -> Tuple[str, int, int, int]:
     match = _ID_RE.match(seq_id)
     if not match:
-        return "U", 0, 0
+        return "U", 0, 0, 0
     kind = match.group("kind")
     sample_index = int(match.group("idx"))
     group_id = int(match.group("gid"))
-    return kind, sample_index, group_id
+    src = match.group("src")
+    source_anchor_id = int(src) if src else 0
+    return kind, sample_index, group_id, source_anchor_id
 
 
 def parse_stockholm(path: Path) -> Tuple[List[str], Dict[str, str], Dict[str, str], Optional[str]]:
@@ -99,7 +110,7 @@ def build_panel_data_from_files(
     anchor_seq = ""
     positive_seq = ""
     for seq_id in row_order:
-        kind, _idx, _gid = _parse_panel_id(seq_id)
+        kind, _idx, _gid, _src = _parse_panel_id(seq_id)
         seq = seq_by_id.get(seq_id, "")
         if kind == "A" and not anchor_seq:
             anchor_seq = seq
@@ -110,13 +121,14 @@ def build_panel_data_from_files(
 
     entries: List[PanelEntry] = []
     for seq_id in row_order:
-        kind, idx, gid = _parse_panel_id(seq_id)
+        kind, idx, gid, src = _parse_panel_id(seq_id)
         entries.append(
             PanelEntry(
                 seq_id=seq_id,
                 kind=kind,
                 sample_index=idx,
                 l5a_group_id=gid,
+                source_anchor_id=src,
                 structure=ss_by_id.get(seq_id, ""),
             )
         )
@@ -128,6 +140,38 @@ def build_panel_data_from_files(
         alignment_length = len(positive_seq)
     elif entries:
         alignment_length = len(entries[0].structure)
+
+    # Heterogeneity summary per L5A group (optional debug aid).
+    debug_rep_by_gid: Dict[int, str] = {}
+    if isinstance(debug_info, dict) and isinstance(debug_info.get("l5a_groups"), list):
+        for g in debug_info.get("l5a_groups", []):
+            try:
+                gid = int(g.get("group_id"))
+                rep = str(g.get("representative_shape", ""))
+            except Exception:
+                continue
+            if gid > 0 and rep:
+                debug_rep_by_gid[gid] = rep
+
+    shape_level = 5
+    shape_method = "auto"
+    if isinstance(debug_info, dict):
+        try:
+            if debug_info.get("shape_level") is not None:
+                shape_level = int(debug_info.get("shape_level"))
+        except Exception:
+            shape_level = 5
+        try:
+            if debug_info.get("shape_method") is not None:
+                shape_method = str(debug_info.get("shape_method"))
+        except Exception:
+            shape_method = "auto"
+    heterogeneity = _build_heterogeneity_summary(
+        entries,
+        shape_level=shape_level,
+        shape_method=shape_method,
+        debug_rep_by_gid=debug_rep_by_gid,
+    )
 
     return {
         "sequenceName": sto_path.stem,
@@ -142,10 +186,12 @@ def build_panel_data_from_files(
                 "kind": e.kind,
                 "sampleIndex": e.sample_index,
                 "l5aGroup": e.l5a_group_id,
+                "sourceAnchorId": e.source_anchor_id,
                 "structure": e.structure,
             }
             for e in entries
         ],
+        "heterogeneity": heterogeneity,
         "debug": debug_info,
         "representatives": representatives,
     }
@@ -160,6 +206,300 @@ def _json_for_html(data: object) -> str:
 def write_html_panel(out_path: Path, panel_data: Dict[str, Any]) -> None:
     data_json = _json_for_html(panel_data)
     out_path.write_text(_build_html_document(data_json), encoding="utf-8")
+
+
+def _weighted_quantile(pairs: List[Tuple[int, int]], q: float) -> int:
+    if not pairs:
+        return 0
+    if q <= 0:
+        return pairs[0][0]
+    if q >= 1:
+        return pairs[-1][0]
+    total = sum(w for _d, w in pairs)
+    if total <= 0:
+        return pairs[0][0]
+    target = q * total
+    acc = 0.0
+    for d, w in pairs:
+        acc += w
+        if acc >= target:
+            return d
+    return pairs[-1][0]
+
+
+def _shape_entropy_bits(weights: List[int]) -> float:
+    total = sum(weights)
+    if total <= 0:
+        return 0.0
+    ent = 0.0
+    for w in weights:
+        if w <= 0:
+            continue
+        p = w / total
+        ent -= p * math.log(p, 2)
+    return ent
+
+
+def _choose_centroid_shape(
+    shapes: List[str],
+    weights: List[int],
+    *,
+    debug_hint: Optional[str],
+) -> Tuple[str, str]:
+    if not shapes:
+        return "", "none"
+
+    n = len(shapes)
+    idx_by_shape = {sh: i for i, sh in enumerate(shapes)}
+
+    # Candidate set:
+    # - If small: exact weighted medoid over all shapes
+    # - If large: approximate by evaluating the top-K shapes by weight (plus debug hint if present)
+    if n <= 120:
+        candidate_idxs = list(range(n))
+        method = "weighted-medoid-exact"
+    else:
+        ordered = sorted(range(n), key=lambda i: (-weights[i], shapes[i]))
+        k = 15 if n <= 500 else 10
+        candidate_idxs = ordered[: min(k, n)]
+        method = f"weighted-medoid-top{len(candidate_idxs)}"
+
+    if debug_hint:
+        hint_idx = idx_by_shape.get(debug_hint)
+        if hint_idx is not None and hint_idx not in candidate_idxs:
+            candidate_idxs = [hint_idx] + candidate_idxs
+            method = method + "+debug-hint"
+
+    best_shape = shapes[candidate_idxs[0]]
+    best_score = None
+    for i in candidate_idxs:
+        cand = shapes[i]
+        score = 0
+        for sh, w in zip(shapes, weights):
+            score += levenshtein(cand, sh) * int(w)
+        if best_score is None or score < best_score:
+            best_score = score
+            best_shape = cand
+    return best_shape, method
+
+
+def _summarize_distribution(
+    shape_weights: Dict[str, int],
+    *,
+    debug_hint: Optional[str],
+    top_n: int = 20,
+) -> Dict[str, object]:
+    shapes = [sh for sh, w in shape_weights.items() if w > 0]
+    weights = [int(shape_weights[sh]) for sh in shapes]
+    centroid, centroid_method = _choose_centroid_shape(
+        shapes,
+        weights,
+        debug_hint=debug_hint,
+    )
+    if not centroid:
+        return {
+            "total": int(sum(weights)),
+            "uniqueShapes": int(len(shapes)),
+            "centroidShape": "",
+            "centroidMethod": centroid_method,
+            "weightedMeanDistance": 0.0,
+            "weightedMedianDistance": 0,
+            "weightedP90Distance": 0,
+            "maxDistance": 0,
+            "entropyBits": 0.0,
+            "histogram": [],
+            "topShapes": [],
+            "outliers": [],
+        }
+
+    dist_hist: Counter[int] = Counter()
+    shape_infos: List[Tuple[int, int, str]] = []  # (-weight, dist, shape)
+    out_infos: List[Tuple[int, int, str]] = []  # (-dist, -weight, shape)
+    total = int(sum(weights))
+    for sh, w in shape_weights.items():
+        if w <= 0:
+            continue
+        d = int(levenshtein(centroid, sh))
+        dist_hist[d] += int(w)
+        shape_infos.append((-int(w), d, sh))
+        out_infos.append((-d, -int(w), sh))
+
+    hist_pairs = sorted(dist_hist.items(), key=lambda t: t[0])
+    mean = (sum(d * w for d, w in hist_pairs) / total) if total > 0 else 0.0
+    p50 = _weighted_quantile(hist_pairs, 0.50)
+    p90 = _weighted_quantile(hist_pairs, 0.90)
+    maxd = hist_pairs[-1][0] if hist_pairs else 0
+
+    shape_infos.sort(key=lambda t: (t[0], t[1], t[2]))
+    out_infos.sort(key=lambda t: (t[0], t[1], t[2]))
+
+    top_shapes = [
+        {"shape": sh, "weight": int(-wneg), "distance": int(d)}
+        for (wneg, d, sh) in shape_infos[:top_n]
+    ]
+    outliers = [
+        {"shape": sh, "weight": int(-wneg), "distance": int(-dneg)}
+        for (dneg, wneg, sh) in out_infos[: min(12, len(out_infos))]
+    ]
+
+    return {
+        "total": total,
+        "uniqueShapes": int(len(shapes)),
+        "centroidShape": centroid,
+        "centroidMethod": centroid_method,
+        "weightedMeanDistance": float(mean),
+        "weightedMedianDistance": int(p50),
+        "weightedP90Distance": int(p90),
+        "maxDistance": int(maxd),
+        "entropyBits": float(_shape_entropy_bits(weights)),
+        "histogram": [{"distance": int(d), "weight": int(w)} for d, w in hist_pairs],
+        "topShapes": top_shapes,
+        "outliers": outliers,
+    }
+
+
+def _build_shape_weights(
+    entries: List[PanelEntry],
+    *,
+    kind: str,
+    shape_level: int,
+    shape_method: str,
+) -> Tuple[Dict[int, Dict[str, int]], Dict[int, Dict[str, int]]]:
+    """Return (structure_counts_by_gid, shape_counts_by_gid)."""
+    structures_by_gid: Dict[int, Counter[str]] = defaultdict(Counter)
+    for e in entries:
+        if e.kind != kind:
+            continue
+        if e.l5a_group_id <= 0:
+            continue
+        if not e.structure:
+            continue
+        ungapped = e.structure.replace("-", "")
+        if not ungapped:
+            continue
+        structures_by_gid[e.l5a_group_id][ungapped] += 1
+
+    shape_cache: Dict[str, str] = {}
+    shapes_by_gid: Dict[int, Counter[str]] = defaultdict(Counter)
+    for gid, struct_counts in structures_by_gid.items():
+        for struct, count in struct_counts.items():
+            sh = shape_cache.get(struct)
+            if sh is None:
+                sh = abstract_shape(struct, level=shape_level, method=shape_method)
+                shape_cache[struct] = sh
+            shapes_by_gid[gid][sh] += int(count)
+
+    return (
+        {gid: dict(counter) for gid, counter in structures_by_gid.items()},
+        {gid: dict(counter) for gid, counter in shapes_by_gid.items()},
+    )
+
+
+def _build_heterogeneity_summary(
+    entries: List[PanelEntry],
+    *,
+    shape_level: int,
+    shape_method: str,
+    debug_rep_by_gid: Dict[int, str],
+) -> Dict[str, object]:
+    struct_counts_a, shape_counts_a = _build_shape_weights(
+        entries, kind="A", shape_level=shape_level, shape_method=shape_method
+    )
+    struct_counts_p, shape_counts_p = _build_shape_weights(
+        entries, kind="P", shape_level=shape_level, shape_method=shape_method
+    )
+
+    gids = sorted(
+        {
+            *struct_counts_a.keys(),
+            *struct_counts_p.keys(),
+            *shape_counts_a.keys(),
+            *shape_counts_p.keys(),
+        }
+    )
+
+    anchor_summary: Dict[int, Dict[str, object]] = {}
+    for gid in gids:
+        if gid in shape_counts_a:
+            anchor_summary[gid] = _summarize_distribution(
+                shape_counts_a[gid],
+                debug_hint=debug_rep_by_gid.get(gid),
+                top_n=20,
+            )
+
+    positive_summary: Dict[int, Dict[str, object]] = {}
+    for gid in gids:
+        if gid in shape_counts_p:
+            positive_summary[gid] = _summarize_distribution(
+                shape_counts_p[gid],
+                debug_hint=None,
+                top_n=20,
+            )
+
+    # Cross-distance: positive shapes to anchor centroid (useful to see drift after edits).
+    positive_to_anchor: Dict[int, Dict[str, object]] = {}
+    for gid in gids:
+        p_shapes = shape_counts_p.get(gid)
+        a_sum = anchor_summary.get(gid)
+        if not p_shapes or not a_sum:
+            continue
+        a_centroid = str(a_sum.get("centroidShape") or "")
+        if not a_centroid:
+            continue
+        dist_hist: Counter[int] = Counter()
+        total = 0
+        for sh, w in p_shapes.items():
+            if w <= 0:
+                continue
+            d = int(levenshtein(a_centroid, sh))
+            dist_hist[d] += int(w)
+            total += int(w)
+        hist_pairs = sorted(dist_hist.items(), key=lambda t: t[0])
+        mean = (sum(d * w for d, w in hist_pairs) / total) if total > 0 else 0.0
+        p90 = _weighted_quantile(hist_pairs, 0.90)
+        maxd = hist_pairs[-1][0] if hist_pairs else 0
+        positive_to_anchor[gid] = {
+            "total": int(total),
+            "anchorCentroidShape": a_centroid,
+            "weightedMeanDistance": float(mean),
+            "weightedP90Distance": int(p90),
+            "maxDistance": int(maxd),
+            "histogram": [{"distance": int(d), "weight": int(w)} for d, w in hist_pairs],
+        }
+
+    groups: List[Dict[str, object]] = []
+    for gid in gids:
+        a_structs = struct_counts_a.get(gid, {})
+        p_structs = struct_counts_p.get(gid, {})
+        a_total = int(sum(a_structs.values()))
+        p_total = int(sum(p_structs.values()))
+        groups.append(
+            {
+                "l5aGroup": int(gid),
+                "anchor": {
+                    "total": a_total,
+                    "uniqueStructures": int(len(a_structs)),
+                    "shapeSummary": anchor_summary.get(gid),
+                }
+                if a_total
+                else None,
+                "positive": {
+                    "total": p_total,
+                    "uniqueStructures": int(len(p_structs)),
+                    "shapeSummary": positive_summary.get(gid),
+                    "toAnchorCentroid": positive_to_anchor.get(gid),
+                }
+                if p_total
+                else None,
+                "debugRepresentativeShape": debug_rep_by_gid.get(gid),
+            }
+        )
+
+    return {
+        "shapeLevel": int(shape_level),
+        "shapeMethod": str(shape_method),
+        "groups": groups,
+    }
 
 
 def _build_html_document(data_json: str) -> str:
@@ -449,6 +789,60 @@ def _build_html_document(data_json: str) -> str:
         font-size: 12px;
         color: var(--muted);
       }}
+
+      table {{
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+      }}
+      th, td {{
+        text-align: left;
+        padding: 8px 8px;
+        border-bottom: 1px solid var(--border);
+        vertical-align: top;
+      }}
+      th {{
+        color: var(--muted);
+        font-weight: 650;
+        background: rgba(255,255,255,0.02);
+        position: sticky;
+        top: 0;
+        z-index: 1;
+      }}
+      tr:hover td {{
+        background: rgba(96,165,250,0.06);
+      }}
+      .histbar {{
+        display: flex;
+        height: 10px;
+        width: 190px;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        overflow: hidden;
+      }}
+      .histbar span {{
+        display: block;
+        height: 100%;
+      }}
+      .shapePreview {{
+        max-width: 520px;
+        font-family: var(--mono);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        opacity: 0.92;
+      }}
+      .detailsGrid {{
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 12px;
+      }}
+      .detailsCard {{
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 10px;
+        background: rgba(255,255,255,0.02);
+      }}
     </style>
   </head>
   <body>
@@ -470,6 +864,7 @@ def _build_html_document(data_json: str) -> str:
           <div class="ctrl span2">
             <label>Order</label>
             <div class="btnrow">
+              <button id="orderAnchorBtn" type="button">Anchor grouped</button>
               <button id="orderBtn" class="primary" type="button">L5A grouped</button>
               <button id="resetOrderBtn" type="button">File order</button>
             </div>
@@ -541,15 +936,31 @@ def _build_html_document(data_json: str) -> str:
           </div>
           <div class="mini">Shows per-column details for the current filters.</div>
         </div>
-        <div class="bd">
-          <div class="kv" id="inspector"></div>
-        </div>
-      </div>
+	        <div class="bd">
+	          <div class="kv" id="inspector"></div>
+	        </div>
+	      </div>
 
-      <div class="panel" id="debugPanel" style="display:none;">
-        <div class="hd">
-          <div class="left">
-            <span class="badge">Debug summary</span>
+	      <div class="panel" id="heteroPanel" style="display:none;">
+	        <div class="hd">
+	          <div class="left">
+	            <span class="badge">L5A heterogeneity</span>
+	          </div>
+	          <div class="mini" id="heteroNote"></div>
+	        </div>
+	        <div class="bd">
+	          <div class="mini" style="margin-bottom:10px;">
+	            Distances are computed on abstract shapes using Levenshtein edit distance. Select a single L5A group (top dropdown) to see details.
+	          </div>
+	          <div id="heteroTable"></div>
+	          <div id="heteroDetails" style="margin-top: 12px;"></div>
+	        </div>
+	      </div>
+
+	      <div class="panel" id="debugPanel" style="display:none;">
+	        <div class="hd">
+	          <div class="left">
+	            <span class="badge">Debug summary</span>
           </div>
           <div class="mini">Copied from the tool's `*.debug.json` output.</div>
         </div>
@@ -662,6 +1073,7 @@ def _build_html_document(data_json: str) -> str:
           kind: e.kind || "U",
           sampleIndex: e.sampleIndex || 0,
           l5aGroup: e.l5aGroup || 0,
+          sourceAnchorId: (e.kind === "A" ? (e.sampleIndex || 0) : (e.sourceAnchorId || 0)),
           structure: e.structure || "",
         }}));
       }}
@@ -670,6 +1082,7 @@ def _build_html_document(data_json: str) -> str:
       const alignmentLength = DATA.alignmentLength || (DATA.anchorSequence || DATA.positiveSequence || "").length || 0;
       const consMask = DATA.consMask || "";
       const columnToOriginal = Array.isArray(DATA.columnToOriginal) ? DATA.columnToOriginal : null;
+      const hetero = (DATA.heterogeneity && Array.isArray(DATA.heterogeneity.groups)) ? DATA.heterogeneity : null;
 
       const groups = Array.from(new Set(entries.map(e => e.l5aGroup))).filter(g => g && g > 0).sort((a,b) => a-b);
 
@@ -708,6 +1121,16 @@ def _build_html_document(data_json: str) -> str:
 
       function sortEntries(list) {{
         if (state.order === "file") return list;
+        if (state.order === "anchor") {{
+          return [...list].sort((a, b) => {{
+            const aKey = a.kind === "A" ? a.sampleIndex : (a.sourceAnchorId || 0);
+            const bKey = b.kind === "A" ? b.sampleIndex : (b.sourceAnchorId || 0);
+            if (aKey !== bKey) return aKey - bKey;
+            if (a.kind !== b.kind) return (a.kind === "A" ? -1 : 1);
+            if (a.sampleIndex !== b.sampleIndex) return a.sampleIndex - b.sampleIndex;
+            return a.id.localeCompare(b.id);
+          }});
+        }}
         return [...list].sort((a, b) => {{
           if (a.l5aGroup !== b.l5aGroup) return a.l5aGroup - b.l5aGroup;
           if (a.kind !== b.kind) return (a.kind === "A" ? -1 : 1);
@@ -779,6 +1202,7 @@ def _build_html_document(data_json: str) -> str:
 
         let shown = 0;
         let lastGroup = null;
+        let lastAnchor = null;
         for (const e of filtered) {{
           if (shown >= state.maxRows) break;
 
@@ -809,6 +1233,29 @@ def _build_html_document(data_json: str) -> str:
             gh.appendChild(left);
             gh.appendChild(sub);
             rowsEl.appendChild(gh);
+          }}
+
+          if (state.order === "anchor") {{
+            const anchorId = e.kind === "A" ? e.sampleIndex : (e.sourceAnchorId || 0);
+            if (anchorId !== lastAnchor) {{
+              lastAnchor = anchorId;
+              const groupEntries = filtered.filter(x => {{
+                const aId = x.kind === "A" ? x.sampleIndex : (x.sourceAnchorId || 0);
+                return aId === lastAnchor;
+              }});
+              const cnt = countByKind(groupEntries);
+              const gh = document.createElement("div");
+              gh.className = "groupHeader";
+              const left = document.createElement("div");
+              left.className = "name";
+              left.textContent = `Anchor_${{String(lastAnchor).padStart(4, "0")}}`;
+              const sub = document.createElement("div");
+              sub.className = "sub";
+              sub.innerHTML = `<span>anchor=${{cnt.a}}</span><span>positive=${{cnt.p}}</span>`;
+              gh.appendChild(left);
+              gh.appendChild(sub);
+              rowsEl.appendChild(gh);
+            }}
           }}
 
           const row = document.createElement("div");
@@ -922,26 +1369,223 @@ def _build_html_document(data_json: str) -> str:
         }}
       }}
 
+      function hueForDistance(d, maxD) {{
+        if (!maxD || maxD <= 0) return 140;
+        const t = Math.min(1, Math.max(0, d / maxD));
+        // 140 (green) → 10 (red)
+        return 140 - t * 130;
+      }}
+
+      function makeHistBar(hist) {{
+        const bar = document.createElement("div");
+        bar.className = "histbar";
+        if (!hist || !hist.length) {{
+          const s = document.createElement("span");
+          s.style.width = "100%";
+          s.style.background = "rgba(255,255,255,0.06)";
+          bar.appendChild(s);
+          return bar;
+        }}
+        const total = hist.reduce((acc, h) => acc + (h.weight || 0), 0) || 1;
+        const maxD = Math.max(...hist.map(h => h.distance || 0));
+        for (const h of hist) {{
+          const span = document.createElement("span");
+          const w = (h.weight || 0);
+          span.style.width = `${{100 * w / total}}%`;
+          const hue = hueForDistance(h.distance || 0, maxD);
+          span.style.background = `hsl(${{hue}}, 78%, 50%)`;
+          span.title = `d=${{h.distance}} weight=${{w}}`;
+          bar.appendChild(span);
+        }}
+        return bar;
+      }}
+
+      function fmt(n, digits=2) {{
+        if (n === null || n === undefined || Number.isNaN(Number(n))) return "-";
+        return Number(n).toFixed(digits);
+      }}
+
+      function fmtInt(n) {{
+        if (n === null || n === undefined || Number.isNaN(Number(n))) return "-";
+        return String(Number(n));
+      }}
+
+      function renderHeterogeneity() {{
+        if (!hetero) return;
+        const panel = document.getElementById("heteroPanel");
+        panel.style.display = "";
+        const note = document.getElementById("heteroNote");
+        note.textContent = `shape_level=${{hetero.shapeLevel}} • shape_method=${{hetero.shapeMethod}}`;
+
+        const wantGid = state.group === "all" ? null : Number(state.group);
+        const rows = hetero.groups
+          .filter(g => g && (wantGid === null || Number(g.l5aGroup) === wantGid))
+          .sort((a, b) => Number(a.l5aGroup) - Number(b.l5aGroup));
+
+        const tableWrap = document.getElementById("heteroTable");
+        tableWrap.innerHTML = "";
+        const tbl = document.createElement("table");
+        const thead = document.createElement("thead");
+        const hr = document.createElement("tr");
+        for (const h of ["L5A", "Anchor (n, mean, p90)", "Anchor hist", "Positive→Anchor centroid (n, mean, p90)", "Pos→A hist", "Centroid preview"]) {{
+          const th = document.createElement("th");
+          th.textContent = h;
+          hr.appendChild(th);
+        }}
+        thead.appendChild(hr);
+        tbl.appendChild(thead);
+        const tbody = document.createElement("tbody");
+
+        for (const g of rows) {{
+          const tr = document.createElement("tr");
+          const gid = Number(g.l5aGroup);
+          const a = g.anchor;
+          const p = g.positive;
+          const aShape = a && a.shapeSummary ? a.shapeSummary : null;
+          const pToA = p && p.toAnchorCentroid ? p.toAnchorCentroid : null;
+
+          const td0 = document.createElement("td");
+          td0.textContent = `L5A_${{gid}}`;
+          tr.appendChild(td0);
+
+          const td1 = document.createElement("td");
+          if (aShape) {{
+            td1.innerHTML = `<div><span class="badge">n=${{fmtInt(a.total)}}</span> <span class="badge">uniq_struct=${{fmtInt(a.uniqueStructures)}}</span></div>` +
+              `<div class="mini">mean=${{fmt(aShape.weightedMeanDistance)}} p90=${{fmtInt(aShape.weightedP90Distance)}}</div>`;
+          }} else {{
+            td1.textContent = "-";
+          }}
+          tr.appendChild(td1);
+
+          const td2 = document.createElement("td");
+          td2.appendChild(makeHistBar(aShape ? aShape.histogram : null));
+          tr.appendChild(td2);
+
+          const td3 = document.createElement("td");
+          if (pToA) {{
+            td3.innerHTML = `<div><span class="badge">n=${{fmtInt(pToA.total)}}</span></div>` +
+              `<div class="mini">mean=${{fmt(pToA.weightedMeanDistance)}} p90=${{fmtInt(pToA.weightedP90Distance)}}</div>`;
+          }} else {{
+            td3.textContent = "-";
+          }}
+          tr.appendChild(td3);
+
+          const td4 = document.createElement("td");
+          td4.appendChild(makeHistBar(pToA ? pToA.histogram : null));
+          tr.appendChild(td4);
+
+          const td5 = document.createElement("td");
+          const centroid = aShape ? (aShape.centroidShape || "") : "";
+          const dbgRep = g.debugRepresentativeShape || "";
+          const preview = document.createElement("div");
+          preview.className = "shapePreview";
+          preview.title = centroid;
+          preview.textContent = centroid ? centroid : "(no centroid)";
+          td5.appendChild(preview);
+          const sub = document.createElement("div");
+          sub.className = "mini";
+          const method = aShape ? (aShape.centroidMethod || "") : "";
+          if (dbgRep && centroid && dbgRep !== centroid) {{
+            sub.textContent = `centroid=${{method}} • debug_rep≠centroid`;
+            sub.style.color = "var(--warn)";
+          }} else {{
+            sub.textContent = method ? `centroid=${{method}}` : "";
+          }}
+          td5.appendChild(sub);
+          tr.appendChild(td5);
+
+          tr.style.cursor = "pointer";
+          tr.addEventListener("click", () => {{
+            const sel = document.getElementById("group");
+            sel.value = String(gid);
+            state.group = String(gid);
+            render();
+          }});
+
+          tbody.appendChild(tr);
+        }}
+
+        tbl.appendChild(tbody);
+        tableWrap.appendChild(tbl);
+
+        const details = document.getElementById("heteroDetails");
+        details.innerHTML = "";
+        if (wantGid !== null) {{
+          const g = rows[0];
+          if (g) {{
+            const a = g.anchor && g.anchor.shapeSummary ? g.anchor.shapeSummary : null;
+            const p = g.positive && g.positive.shapeSummary ? g.positive.shapeSummary : null;
+            const cardWrap = document.createElement("div");
+            cardWrap.className = "detailsGrid";
+
+            const mkCard = (title, sum) => {{
+              const c = document.createElement("div");
+              c.className = "detailsCard";
+              const h = document.createElement("div");
+              h.style.display = "flex";
+              h.style.justifyContent = "space-between";
+              h.style.alignItems = "center";
+              h.style.gap = "8px";
+              const t = document.createElement("div");
+              t.textContent = title;
+              t.style.fontWeight = "650";
+              const b = document.createElement("div");
+              b.className = "mini";
+              b.textContent = sum ? `unique_shapes=${{sum.uniqueShapes}} entropy=${{fmt(sum.entropyBits)}}` : "";
+              h.appendChild(t);
+              h.appendChild(b);
+              c.appendChild(h);
+
+              if (!sum) {{
+                const m = document.createElement("div");
+                m.className = "mini";
+                m.textContent = "No data.";
+                c.appendChild(m);
+                return c;
+              }}
+
+              const pre = document.createElement("pre");
+              pre.className = "mono";
+              pre.style.margin = "8px 0 0 0";
+              const top = (sum.topShapes || []).map(s => `w=${{String(s.weight).padStart(3,' ')}} d=${{String(s.distance).padStart(2,' ')}}  ${{s.shape}}`).join("\\n");
+              const outs = (sum.outliers || []).map(s => `w=${{String(s.weight).padStart(3,' ')}} d=${{String(s.distance).padStart(2,' ')}}  ${{s.shape}}`).join("\\n");
+              pre.textContent = `centroid: ${{sum.centroidShape}}\\n\\nTop shapes (by weight):\\n${{top}}\\n\\nOutliers (by distance):\\n${{outs}}`;
+              c.appendChild(pre);
+              return c;
+            }};
+
+            cardWrap.appendChild(mkCard("Anchor shapes", a));
+            cardWrap.appendChild(mkCard("Positive shapes", p));
+            details.appendChild(cardWrap);
+          }}
+        }}
+      }}
+
       function render() {{
         state.start = clamp(state.start, 1, Math.max(1, alignmentLength - state.width + 1));
         state.width = clamp(state.width, 20, Math.max(20, alignmentLength || 20));
         state.maxRows = clamp(state.maxRows, 10, 5000);
         state.inspectCol = clamp(state.inspectCol, 1, Math.max(1, alignmentLength));
 
+        const orderAnchorBtn = document.getElementById("orderAnchorBtn");
         const orderBtn = document.getElementById("orderBtn");
         const resetOrderBtn = document.getElementById("resetOrderBtn");
-        if (state.order === "l5a") {{
+        orderAnchorBtn.classList.remove("primary");
+        orderBtn.classList.remove("primary");
+        resetOrderBtn.classList.remove("primary");
+        if (state.order === "anchor") {{
+          orderAnchorBtn.classList.add("primary");
+        }} else if (state.order === "l5a") {{
           orderBtn.classList.add("primary");
-          resetOrderBtn.classList.remove("primary");
         }} else {{
           resetOrderBtn.classList.add("primary");
-          orderBtn.classList.remove("primary");
         }}
 
         const filtered = sortEntries(applyFilters(entries));
         renderTracks(filtered);
         renderRows(filtered);
         updateInspector(filtered);
+        renderHeterogeneity();
 
         const cntAll = countByKind(filtered);
         document.getElementById("counts").textContent = `shown: anchor=${{cntAll.a}} positive=${{cntAll.p}}`;
@@ -973,6 +1617,10 @@ def _build_html_document(data_json: str) -> str:
 
         document.getElementById("orderBtn").addEventListener("click", () => {{
           state.order = "l5a";
+          render();
+        }});
+        document.getElementById("orderAnchorBtn").addEventListener("click", () => {{
+          state.order = "anchor";
           render();
         }});
         document.getElementById("resetOrderBtn").addEventListener("click", () => {{

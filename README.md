@@ -58,6 +58,17 @@ To disable fuzzy clustering and use exact L5A strings as groups:
 python main.py --input sequences.fasta --l5a-fuzzy-clusters 0
 ```
 
+### Dropping Rare L5A Groups
+
+By default, the tool keeps only the most abundant L5A groups until they cover
+90% of the sampled structures (`--l5a-keep-fraction 0.90`).
+
+To keep all groups:
+
+```bash
+python main.py --input sequences.fasta --l5a-keep-fraction 1.0
+```
+
 ### Representative selection (optional)
 
 Enable clustering of abstract shapes and output representative structures:

@@ -27,7 +27,8 @@ def _sample_unique(items: Sequence, k: int, rng: random.Random) -> List:
 
 
 def build_global_edit_script(
-    eligible_pairs: Set[Tuple[int, int]],
+    eligible_pairs_delete: Set[Tuple[int, int]],
+    eligible_pairs_insert: Set[Tuple[int, int]],
     eligible_unpaired: Set[int],
     n_pair_delete: int,
     n_pair_insert: int,
@@ -37,10 +38,16 @@ def build_global_edit_script(
 ) -> List[EditOp]:
     ops: List[EditOp] = []
 
-    pairs_list = sorted(eligible_pairs)
-    pair_del = _sample_unique(pairs_list, min(n_pair_delete, len(pairs_list)), rng)
-    remaining_pairs = [p for p in pairs_list if p not in set(pair_del)]
-    pair_ins = _sample_unique(remaining_pairs, min(n_pair_insert, len(remaining_pairs)), rng)
+    pairs_del_list = sorted(eligible_pairs_delete)
+    pair_del = _sample_unique(
+        pairs_del_list, min(n_pair_delete, len(pairs_del_list)), rng
+    )
+    pair_del_set = set(pair_del)
+
+    pairs_ins_list = [p for p in sorted(eligible_pairs_insert) if p not in pair_del_set]
+    pair_ins = _sample_unique(
+        pairs_ins_list, min(n_pair_insert, len(pairs_ins_list)), rng
+    )
 
     unpaired_list = sorted(eligible_unpaired)
     unp_del = _sample_unique(unpaired_list, min(n_unpaired_delete, len(unpaired_list)), rng)

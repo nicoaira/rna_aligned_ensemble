@@ -54,6 +54,7 @@ class EnsembleResult:
     positive_structures_aligned: List[str]
     anchor_group_ids: List[int]
     positive_group_ids: List[int]
+    positive_source_anchor_ids: List[int]
     cons_mask: str
     column_to_original: List[Optional[int]]
     representatives: List[RepresentativeStructure]
